@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111318">
+  <title>Alerta de Localização</title>
+  <style>
+    :root { color-scheme: dark; --bg:#111318; --panel:#1b1f27; --muted:#aab2c0; --accent:#e53945; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; padding:24px 16px; background:var(--bg); color:#f4f5f7; font:16px system-ui, sans-serif; display:grid; place-items:center; }
+    main { width:min(100%,480px); background:var(--panel); border:1px solid #303642; border-radius:20px; padding:24px; box-shadow:0 18px 55px #0006; }
+    h1 { margin:0 0 8px; font-size:1.55rem; }
+    p { color:var(--muted); line-height:1.5; }
+    button { width:100%; border:0; border-radius:12px; padding:14px 16px; margin-top:12px; color:white; background:var(--accent); font-weight:700; font-size:1rem; cursor:pointer; }
+    button.secondary { background:#343b48; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .status { margin-top:18px; padding:14px; border-radius:12px; background:#12161d; line-height:1.5; overflow-wrap:anywhere; }
+    .small { font-size:.88rem; }
+    label { display:block; margin-top:18px; font-weight:600; }
+    input { width:100%; margin-top:8px; padding:12px; border-radius:10px; border:1px solid #424b59; background:#10141a; color:white; font:inherit; }
+    .success { color:#7ee0a1; font-weight:700; }
+    .warning { color:#ffd27a; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>📍 Alerta de localização</h1>
+  <p>Salve o ponto onde você está. Quando o celular entrar novamente perto desse local, a página mostrará um alerta.</p>
+
+  <label for="radius">Distância para considerar que chegou (metros)</label>
+  <input id="radius" type="number" min="5" max="500" value="20">
+
+  <button id="save">Salvar minha posição atual</button>
+  <button id="start" class="secondary">Ativar monitoramento</button>
+  <button id="stop" class="secondary" disabled>Parar monitoramento</button>
+  <button id="clear" class="secondary">Apagar posição salva</button>
+
+  <div class="status" id="status" aria-live="polite">Aguardando uma ação.</div>
+  <p class="small warning">Importante: use esta página em HTTPS e permita o acesso à localização. O navegador precisa manter esta página aberta e ativa; se fechar a página ou o sistema suspender o navegador, o alerta pode não funcionar. GPS e rede têm margem de erro, então a posição não é literalmente exata.</p>
+</main>
+
+<script>
+(() => {
+  const statusEl = document.getElementById('status');
+  const saveBtn = document.getElementById('save');
+  const startBtn = document.getElementById('start');
+  const stopBtn = document.getElementById('stop');
+  const clearBtn = document.getElementById('clear');
+  const radiusInput = document.getElementById('radius');
+
+  const STORAGE_KEY = 'alerta_localizacao_destino_v1';
+  let watchId = null;
+  let inside = false;
+  let lastAlertAt = 0;
+
+  function setStatus(message) {
+    statusEl.textContent = message;
+  }
+
+  function getTarget() {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY)); }
+    catch { return null; }
+  }
+
+  function distanceMeters(a, b) {
+    const rad = value => value * Math.PI / 180;
+    const earthRadius = 6371000;
+    const dLat = rad(b.latitude - a.latitude);
+    const dLon = rad(b.longitude - a.longitude);
+    const lat1 = rad(a.latitude);
+    const lat2 = rad(b.latitude);
+    const h = Math.sin(dLat / 2) ** 2 +
+      Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+    return 2 * earthRadius * Math.asin(Math.sqrt(h));
+  }
+
+  function requestPosition(onSuccess, onError) {
+    if (!('geolocation' in navigator)) {
+      setStatus('Este navegador não oferece suporte à localização.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(onSuccess, error => {
+      const messages = {
+        1: 'Permissão de localização negada. Libere a permissão nas configurações do navegador.',
+        2: 'Não foi possível determinar a posição. Verifique o GPS e tente novamente.',
+        3: 'A localização demorou demais. Tente novamente.'
+      };
+      (onError || (() => setStatus(messages[error.code] || 'Erro ao obter localização.'))) (error);
+    }, { enableHighAccuracy:true, maximumAge:0, timeout:20000 });
+  }
+
+  saveBtn.addEventListener('click', () => {
+    saveBtn.disabled = true;
+    setStatus('Obtendo sua posição atual…');
+    requestPosition(position => {
+      const target = {
+        latitude: position.coords.latitude,
+        longitude: position.coords.longitude,
+        savedAt: new Date().toISOString()
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(target));
+      inside = false;
+      setStatus(`Posição salva!\\nLatitude: ${target.latitude.toFixed(6)}\\nLongitude: ${target.longitude.toFixed(6)}\\nPrecisão informada pelo aparelho: cerca de ${Math.round(position.coords.accuracy)} m.`);
+      saveBtn.disabled = false;
+    }, () => { saveBtn.disabled = false; });
+  });
+
+  function checkPosition(position) {
+    const target = getTarget();
+    if (!target) {
+      setStatus('Nenhuma posição salva. Primeiro toque em “Salvar minha posição atual”.');
+      stopMonitoring();
+      return;
+    }
+    const current = {
+      latitude:position.coords.latitude,
+      longitude:position.coords.longitude
+    };
+    const distance = distanceMeters(current, target);
+    const radius = Math.max(5, Math.min(500, Number(radiusInput.value) || 20));
+    const accuracy = Math.round(position.coords.accuracy);
+
+    if (distance <= radius) {
+      if (!inside || Date.now() - lastAlertAt > 60000) {
+        inside = true;
+        lastAlertAt = Date.now();
+        setStatus(`✅ Você chegou ao local salvo!\\nDistância aproximada: ${distance.toFixed(1)} m.\\nPrecisão atual do GPS: ±${accuracy} m.`);
+        alert('📍 Você chegou ao local salvo!');
+        if ('vibrate' in navigator) navigator.vibrate([200, 100, 200]);
+      }
+    } else {
+      inside = false;
+      setStatus(`Monitorando…\\nFaltam aproximadamente ${distance.toFixed(1)} m para o ponto salvo.\\nPrecisão atual do GPS: ±${accuracy} m.`);
+    }
+  }
+
+  function stopMonitoring() {
+    if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+  }
+
+  startBtn.addEventListener('click', () => {
+    if (!getTarget()) {
+      setStatus('Salve uma posição antes de ativar o monitoramento.');
+      return;
+    }
+    if (!navigator.geolocation) {
+      setStatus('Este navegador não oferece suporte à localização.');
+      return;
+    }
+    if (watchId !== null) return;
+    inside = false;
+    setStatus('Ativando monitoramento… mantenha esta página aberta.');
+    watchId = navigator.geolocation.watchPosition(checkPosition, error => {
+      const messages = {
+        1:'Permissão de localização negada. Libere a permissão no navegador.',
+        2:'Sinal de localização indisponível. Verifique o GPS.',
+        3:'A atualização da localização demorou demais.'
+      };
+      setStatus(messages[error.code] || 'Erro ao monitorar a localização.');
+    }, { enableHighAccuracy:true, maximumAge:1000, timeout:20000 });
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+  });
+
+  stopBtn.addEventListener('click', () => {
+    stopMonitoring();
+    setStatus('Monitoramento parado.');
+  });
+
+  clearBtn.addEventListener('click', () => {
+    localStorage.removeItem(STORAGE_KEY);
+    stopMonitoring();
+    inside = false;
+    setStatus('Posição salva apagada.');
+  });
+
+  if (getTarget()) setStatus('Já existe uma posição salva neste navegador. Você pode ativar o monitoramento.');
+})();
+</script>
+</body>
+</html>
